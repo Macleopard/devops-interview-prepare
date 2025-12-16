@@ -1379,4 +1379,337 @@ output.elasticsearch:
 - Для production используйте централизованное логирование
 - Логи аутентификации важны для безопасности
 
+---
+
+### Вопрос 11: Как настроить SFTP сервер в Linux?
+
+**Ответ:**
+
+**SFTP** (SSH File Transfer Protocol) - безопасная передача файлов поверх SSH.
+
+**Архитектура:**
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                         SFTP Server                              │
+│                                                                  │
+│  ┌─────────────────────────────────────────────────────────┐   │
+│  │                       sshd                               │   │
+│  │                                                          │   │
+│  │  ┌──────────────────────────────────────────────────┐  │   │
+│  │  │              Subsystem: sftp                      │  │   │
+│  │  │         internal-sftp / sftp-server               │  │   │
+│  │  └──────────────────────────────────────────────────┘  │   │
+│  └─────────────────────────────────────────────────────────┘   │
+│                              │                                   │
+│         ┌────────────────────┼────────────────────┐             │
+│         │                    │                    │             │
+│    ┌────▼────┐          ┌────▼────┐         ┌────▼────┐        │
+│    │ user1   │          │ user2   │         │ user3   │        │
+│    │ (chroot)│          │ (chroot)│         │ (full)  │        │
+│    │/home/   │          │/data/   │         │         │        │
+│    │ user1/  │          │ user2/  │         │         │        │
+│    └─────────┘          └─────────┘         └─────────┘        │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+**1. Базовая настройка (chroot для группы):**
+
+```bash
+# Создать группу для SFTP пользователей
+groupadd sftpusers
+
+# Создать пользователя
+useradd -m -g sftpusers -s /usr/sbin/nologin sftpuser1
+passwd sftpuser1
+
+# Настроить директорию для chroot
+# ВАЖНО: директория chroot должна принадлежать root
+mkdir -p /home/sftpuser1/upload
+chown root:root /home/sftpuser1
+chmod 755 /home/sftpuser1
+
+# Директория для записи пользователем
+chown sftpuser1:sftpusers /home/sftpuser1/upload
+chmod 755 /home/sftpuser1/upload
+```
+
+**2. Конфигурация sshd_config:**
+
+```bash
+# /etc/ssh/sshd_config
+
+# Заменить Subsystem sftp
+# Было: Subsystem sftp /usr/lib/openssh/sftp-server
+Subsystem sftp internal-sftp
+
+# Настройки для группы sftpusers
+Match Group sftpusers
+    ChrootDirectory %h
+    ForceCommand internal-sftp
+    AllowTcpForwarding no
+    X11Forwarding no
+    PermitTunnel no
+    AllowAgentForwarding no
+
+# Или для конкретного пользователя
+Match User sftpuser1
+    ChrootDirectory /data/sftp/%u
+    ForceCommand internal-sftp -l INFO
+    AllowTcpForwarding no
+    X11Forwarding no
+```
+
+```bash
+# Проверить конфиг
+sshd -t
+
+# Перезапустить
+systemctl restart sshd
+```
+
+**3. Chroot в отдельную директорию:**
+
+```bash
+# Структура для нескольких пользователей
+mkdir -p /data/sftp/{user1,user2,user3}
+
+# Для каждого пользователя
+for user in user1 user2 user3; do
+    useradd -g sftpusers -d /data/sftp/$user -s /usr/sbin/nologin $user
+    passwd $user
+    
+    # Директории
+    chown root:root /data/sftp/$user
+    chmod 755 /data/sftp/$user
+    
+    mkdir /data/sftp/$user/upload
+    chown $user:sftpusers /data/sftp/$user/upload
+    chmod 755 /data/sftp/$user/upload
+done
+```
+
+**4. Аутентификация по ключам:**
+
+```bash
+# На клиенте - сгенерировать ключ
+ssh-keygen -t ed25519 -f ~/.ssh/sftp_key
+
+# Создать директорию для ключей (внутри chroot!)
+# Вариант 1: Если chroot = /home/user
+mkdir -p /home/sftpuser1/.ssh
+cat client_public_key.pub >> /home/sftpuser1/.ssh/authorized_keys
+chown -R sftpuser1:sftpusers /home/sftpuser1/.ssh
+chmod 700 /home/sftpuser1/.ssh
+chmod 600 /home/sftpuser1/.ssh/authorized_keys
+
+# Вариант 2: AuthorizedKeysFile вне chroot
+# /etc/ssh/sshd_config
+Match Group sftpusers
+    ChrootDirectory %h
+    ForceCommand internal-sftp
+    AuthorizedKeysFile /etc/ssh/sftp_keys/%u
+```
+
+```bash
+# Создать файлы ключей
+mkdir -p /etc/ssh/sftp_keys
+cat user1_public.pub > /etc/ssh/sftp_keys/user1
+chmod 600 /etc/ssh/sftp_keys/user1
+```
+
+**5. SFTP-only (без shell) с ограничениями:**
+
+```bash
+# /etc/ssh/sshd_config
+
+# Глобальные настройки
+PasswordAuthentication no
+PubkeyAuthentication yes
+
+Match Group sftpusers
+    PasswordAuthentication yes          # Разрешить пароль для SFTP
+    ChrootDirectory /data/sftp/%u
+    ForceCommand internal-sftp -l VERBOSE -f LOCAL3
+    AllowTcpForwarding no
+    X11Forwarding no
+    PermitTunnel no
+    AllowAgentForwarding no
+    # Ограничение по IP
+    # AllowUsers sftpuser1@192.168.1.*
+
+# Логирование
+# internal-sftp -l VERBOSE записывает в syslog
+# -f LOCAL3 - facility для rsyslog
+
+# /etc/rsyslog.d/sftp.conf
+local3.*    /var/log/sftp.log
+```
+
+**6. Квоты и ограничения:**
+
+```bash
+# Квоты на диск (через файловую систему)
+# Включить квоты
+apt install quota
+# /etc/fstab: добавить usrquota,grpquota к опциям монтирования
+mount -o remount /data
+
+# Установить квоту пользователю (100MB soft, 150MB hard)
+setquota -u sftpuser1 100000 150000 0 0 /data
+quota -u sftpuser1
+
+# Или через XFS
+xfs_quota -x -c 'limit bsoft=100m bhard=150m sftpuser1' /data
+```
+
+**7. Скрипт создания SFTP пользователя:**
+
+```bash
+#!/bin/bash
+# create-sftp-user.sh
+
+USERNAME=$1
+PASSWORD=$2
+SFTP_ROOT="/data/sftp"
+GROUP="sftpusers"
+
+if [ -z "$USERNAME" ] || [ -z "$PASSWORD" ]; then
+    echo "Usage: $0 <username> <password>"
+    exit 1
+fi
+
+# Создать пользователя
+useradd -g $GROUP -d $SFTP_ROOT/$USERNAME -s /usr/sbin/nologin $USERNAME
+echo "$USERNAME:$PASSWORD" | chpasswd
+
+# Создать директории
+mkdir -p $SFTP_ROOT/$USERNAME/{upload,download}
+chown root:root $SFTP_ROOT/$USERNAME
+chmod 755 $SFTP_ROOT/$USERNAME
+
+chown $USERNAME:$GROUP $SFTP_ROOT/$USERNAME/upload
+chmod 755 $SFTP_ROOT/$USERNAME/upload
+
+chown $USERNAME:$GROUP $SFTP_ROOT/$USERNAME/download
+chmod 755 $SFTP_ROOT/$USERNAME/download
+
+echo "SFTP user $USERNAME created"
+echo "Connect: sftp $USERNAME@$(hostname)"
+```
+
+**8. Клиентские команды:**
+
+```bash
+# Подключение
+sftp user@server
+sftp -P 2222 user@server                    # Нестандартный порт
+sftp -i ~/.ssh/sftp_key user@server         # С ключом
+
+# Команды внутри sftp
+sftp> ls                    # Список файлов (удалённый)
+sftp> lls                   # Список файлов (локальный)
+sftp> cd /upload            # Сменить директорию
+sftp> lcd /local/path       # Сменить локальную директорию
+sftp> put file.txt          # Загрузить файл
+sftp> put -r folder/        # Загрузить директорию
+sftp> get file.txt          # Скачать файл
+sftp> get -r folder/        # Скачать директорию
+sftp> rm file.txt           # Удалить файл
+sftp> mkdir newdir          # Создать директорию
+sftp> bye                   # Выход
+
+# Однострочные команды
+sftp user@server:/path/file.txt ./local/
+sftp user@server <<< 'put localfile.txt'
+
+# Batch mode
+sftp -b commands.txt user@server
+
+# commands.txt:
+# cd /upload
+# put *.csv
+# bye
+```
+
+**9. Автоматизация с SSHFS:**
+
+```bash
+# Монтирование SFTP как файловая система
+apt install sshfs
+
+# Монтировать
+sshfs user@server:/data /mnt/sftp -o IdentityFile=~/.ssh/sftp_key
+
+# С опциями
+sshfs user@server:/data /mnt/sftp \
+    -o IdentityFile=~/.ssh/sftp_key \
+    -o reconnect \
+    -o ServerAliveInterval=15 \
+    -o allow_other
+
+# Размонтировать
+fusermount -u /mnt/sftp
+
+# В fstab
+# user@server:/data /mnt/sftp fuse.sshfs noauto,x-systemd.automount,_netdev,users,IdentityFile=/home/user/.ssh/sftp_key 0 0
+```
+
+**10. Мониторинг и логирование:**
+
+```bash
+# Просмотр активных сессий
+ss -tnp | grep ssh
+who
+
+# Логи
+tail -f /var/log/auth.log | grep sftp
+tail -f /var/log/sftp.log  # Если настроено отдельно
+
+# Аудит файлов (auditd)
+auditctl -w /data/sftp -p rwxa -k sftp_access
+ausearch -k sftp_access
+
+# Fail2ban для SFTP
+# /etc/fail2ban/jail.local
+[sshd]
+enabled = true
+port = ssh
+filter = sshd
+logpath = /var/log/auth.log
+maxretry = 3
+bantime = 3600
+```
+
+**11. Troubleshooting:**
+
+```bash
+# Проблема: Permission denied
+# Проверить права на chroot директорию
+ls -la /data/sftp/user1
+# Должно быть: root:root, 755
+
+# Проблема: Не работает chroot
+# Проверить sshd_config
+sshd -T | grep -i chroot
+sshd -T | grep -i sftp
+
+# Проблема: Нет доступа к файлам
+# Проверить владельца директорий внутри chroot
+ls -la /data/sftp/user1/
+
+# Debug подключения
+sftp -vvv user@server
+
+# На сервере
+journalctl -u sshd -f
+tail -f /var/log/auth.log
+```
+
+**Ключевые моменты:**
+- Chroot директория должна принадлежать root
+- `internal-sftp` лучше чем `sftp-server` для chroot
+- Используйте ключи вместо паролей где возможно
+- Логируйте все операции для аудита
+- Настройте квоты для защиты от переполнения диска
+
 

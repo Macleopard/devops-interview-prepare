@@ -985,4 +985,728 @@ def replay_dlq_messages(source_queue, target_queue, filter_func=None):
 - Используйте exponential backoff для retry
 - Устанавливайте максимальное количество попыток
 
+---
+
+## Бэкапирование и восстановление Kafka
+
+### Вопрос 11: Как организовать бэкапирование Kafka?
+
+**Ответ:**
+
+**Что нужно бэкапить:**
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                    Kafka Backup Components                       │
+│                                                                  │
+│  1. Данные топиков (log segments):                              │
+│     /var/lib/kafka/data/<topic>-<partition>/                    │
+│     ├── 00000000000000000000.log                                │
+│     ├── 00000000000000000000.index                              │
+│     ├── 00000000000000000000.timeindex                          │
+│     └── ...                                                      │
+│                                                                  │
+│  2. Метаданные ZooKeeper/KRaft:                                 │
+│     - Конфигурации топиков                                      │
+│     - ACL                                                       │
+│     - Consumer offsets                                          │
+│     - Cluster metadata                                          │
+│                                                                  │
+│  3. Конфигурация:                                               │
+│     /etc/kafka/server.properties                                │
+│     /etc/kafka/zookeeper.properties                             │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+**Стратегии бэкапирования:**
+
+| Стратегия | Описание | RPO | Сложность |
+|-----------|----------|-----|-----------|
+| **MirrorMaker 2** | Репликация в другой кластер | Минуты | Средняя |
+| **Log segments copy** | Копирование файлов данных | Часы | Низкая |
+| **Consumer-based** | Вычитывание и сохранение | Зависит | Высокая |
+| **Confluent Replicator** | Enterprise решение | Минуты | Низкая |
+
+---
+
+### Вопрос 12: Как использовать MirrorMaker 2 для бэкапирования?
+
+**Ответ:**
+
+**MirrorMaker 2** — официальный инструмент репликации Kafka (на базе Kafka Connect).
+
+**Архитектура:**
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                    MirrorMaker 2 Architecture                    │
+│                                                                  │
+│  Source Cluster                    Target Cluster (Backup)      │
+│  ┌─────────────────┐              ┌─────────────────┐          │
+│  │   Broker 1      │              │   Broker 1      │          │
+│  │   Broker 2      │              │   Broker 2      │          │
+│  │   Broker 3      │              │   Broker 3      │          │
+│  │                 │              │                 │          │
+│  │  orders         │──────────────│  source.orders  │          │
+│  │  payments       │  MirrorMaker │  source.payments│          │
+│  │  users          │      2       │  source.users   │          │
+│  └─────────────────┘              └─────────────────┘          │
+│                                                                  │
+│  Что реплицируется:                                             │
+│  ✓ Сообщения                                                    │
+│  ✓ Consumer offsets                                             │
+│  ✓ Topic configurations                                         │
+│  ✓ ACLs (опционально)                                          │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+**Конфигурация MirrorMaker 2:**
+
+```properties
+# mm2.properties
+
+# Кластеры
+clusters = source, target
+source.bootstrap.servers = kafka-source-1:9092,kafka-source-2:9092
+target.bootstrap.servers = kafka-backup-1:9092,kafka-backup-2:9092
+
+# Репликация source -> target
+source->target.enabled = true
+source->target.topics = orders, payments, users, .*-events
+# Или все топики: source->target.topics = .*
+
+# Исключить системные топики
+source->target.topics.exclude = __consumer_offsets, __transaction_state, connect-.*
+
+# Репликация конфигураций топиков
+sync.topic.configs.enabled = true
+sync.topic.acls.enabled = true
+
+# Репликация consumer offsets (для failover)
+source->target.emit.checkpoints.enabled = true
+source->target.emit.heartbeats.enabled = true
+checkpoints.topic.replication.factor = 3
+heartbeats.topic.replication.factor = 3
+
+# Replication factor для реплицированных топиков
+replication.factor = 3
+
+# Настройки производительности
+tasks.max = 4
+offset.lag.max = 100
+
+# Refresh интервалы
+refresh.topics.interval.seconds = 60
+refresh.groups.interval.seconds = 60
+```
+
+**Запуск MirrorMaker 2:**
+
+```bash
+# Standalone mode
+connect-mirror-maker.sh mm2.properties
+
+# Distributed mode (как Kafka Connect)
+# 1. Запустить Kafka Connect кластер
+# 2. Добавить MirrorMaker connectors через REST API
+
+curl -X POST http://connect:8083/connectors \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "mirror-source-to-target",
+    "config": {
+      "connector.class": "org.apache.kafka.connect.mirror.MirrorSourceConnector",
+      "source.cluster.alias": "source",
+      "target.cluster.alias": "target",
+      "source.cluster.bootstrap.servers": "kafka-source:9092",
+      "target.cluster.bootstrap.servers": "kafka-backup:9092",
+      "topics": "orders,payments,users",
+      "tasks.max": "4"
+    }
+  }'
+```
+
+**Docker Compose для MirrorMaker 2:**
+
+```yaml
+version: '3.8'
+
+services:
+  mirrormaker:
+    image: apache/kafka:3.6.0
+    command: >
+      /opt/kafka/bin/connect-mirror-maker.sh 
+      /opt/kafka/config/mm2.properties
+    volumes:
+      - ./mm2.properties:/opt/kafka/config/mm2.properties
+    environment:
+      KAFKA_HEAP_OPTS: "-Xms512m -Xmx2g"
+    depends_on:
+      - kafka-source
+      - kafka-backup
+```
+
+**Мониторинг MirrorMaker 2:**
+
+```bash
+# Проверка лага репликации
+kafka-consumer-groups.sh \
+    --bootstrap-server kafka-backup:9092 \
+    --describe \
+    --group mirrormaker2-cluster
+
+# Метрики (JMX/Prometheus)
+# kafka.connect.mirror:type=MirrorSourceConnector
+# - record-count
+# - replication-latency-ms-avg
+# - record-age-ms-avg
+
+# Проверка heartbeats
+kafka-console-consumer.sh \
+    --bootstrap-server kafka-backup:9092 \
+    --topic heartbeats \
+    --from-beginning
+```
+
+---
+
+### Вопрос 13: Как делать бэкап через копирование log segments?
+
+**Ответ:**
+
+**Простой способ** — копирование файлов данных.
+
+**1. Определение директорий:**
+```bash
+# В server.properties
+log.dirs=/var/lib/kafka/data
+
+# Структура
+/var/lib/kafka/data/
+├── orders-0/
+│   ├── 00000000000000000000.log
+│   ├── 00000000000000000000.index
+│   ├── 00000000000000000000.timeindex
+│   └── leader-epoch-checkpoint
+├── orders-1/
+├── payments-0/
+├── __consumer_offsets-0/
+└── ...
+```
+
+**2. Скрипт бэкапа:**
+
+```bash
+#!/bin/bash
+# kafka-backup.sh
+
+KAFKA_DATA_DIR="/var/lib/kafka/data"
+BACKUP_DIR="/backup/kafka"
+DATE=$(date +%Y%m%d_%H%M%S)
+BACKUP_PATH="${BACKUP_DIR}/${DATE}"
+
+# Создать директорию бэкапа
+mkdir -p "${BACKUP_PATH}"
+
+# Список топиков для бэкапа (исключить системные)
+TOPICS=$(ls -d ${KAFKA_DATA_DIR}/*-* | grep -v __consumer_offsets | grep -v __transaction)
+
+for topic_partition in ${TOPICS}; do
+    topic_name=$(basename ${topic_partition})
+    echo "Backing up: ${topic_name}"
+    
+    # Копирование с сохранением атрибутов
+    rsync -av --progress \
+        "${topic_partition}/" \
+        "${BACKUP_PATH}/${topic_name}/"
+done
+
+# Бэкап конфигурации
+cp -r /etc/kafka "${BACKUP_PATH}/config"
+
+# Сжатие
+cd "${BACKUP_DIR}"
+tar -czvf "kafka-backup-${DATE}.tar.gz" "${DATE}"
+rm -rf "${DATE}"
+
+# Удаление старых бэкапов (старше 7 дней)
+find "${BACKUP_DIR}" -name "*.tar.gz" -mtime +7 -delete
+
+echo "Backup completed: kafka-backup-${DATE}.tar.gz"
+```
+
+**3. Бэкап в S3/MinIO:**
+
+```bash
+#!/bin/bash
+# kafka-backup-s3.sh
+
+KAFKA_DATA_DIR="/var/lib/kafka/data"
+S3_BUCKET="s3://kafka-backups"
+DATE=$(date +%Y%m%d_%H%M%S)
+
+# Для каждого топика
+for topic_dir in $(ls -d ${KAFKA_DATA_DIR}/*-* | grep -v __ ); do
+    topic=$(basename ${topic_dir})
+    
+    # Синхронизация в S3
+    aws s3 sync "${topic_dir}" "${S3_BUCKET}/${DATE}/${topic}/" \
+        --exclude "*.tmp" \
+        --exclude "*.deleted"
+done
+
+# Бэкап конфигурации
+aws s3 cp /etc/kafka/server.properties "${S3_BUCKET}/${DATE}/config/"
+
+echo "Backup completed to ${S3_BUCKET}/${DATE}"
+```
+
+**4. Использование BorgBackup:**
+
+```bash
+#!/bin/bash
+# kafka-backup-borg.sh
+
+export BORG_REPO="/backup/kafka-borg"
+export BORG_PASSPHRASE="your-passphrase"
+
+# Инициализация (первый раз)
+# borg init --encryption=repokey ${BORG_REPO}
+
+# Создание бэкапа
+borg create \
+    --verbose \
+    --stats \
+    --compression zstd,3 \
+    --exclude '/var/lib/kafka/data/__*' \
+    "${BORG_REPO}::kafka-{now}" \
+    /var/lib/kafka/data \
+    /etc/kafka
+
+# Retention
+borg prune \
+    --keep-hourly 24 \
+    --keep-daily 7 \
+    --keep-weekly 4 \
+    ${BORG_REPO}
+```
+
+**Важно:** При копировании log segments нужно учитывать:
+- Бэкап при остановленном брокере или низкой нагрузке
+- Консистентность данных (active segments могут меняться)
+- Consumer offsets бэкапятся отдельно
+
+---
+
+### Вопрос 14: Как экспортировать данные из топиков для бэкапа?
+
+**Ответ:**
+
+**Consumer-based backup** — вычитывание сообщений и сохранение.
+
+**1. kafka-console-consumer:**
+
+```bash
+# Экспорт в файл
+kafka-console-consumer.sh \
+    --bootstrap-server kafka:9092 \
+    --topic orders \
+    --from-beginning \
+    --timeout-ms 30000 \
+    --property print.key=true \
+    --property print.timestamp=true \
+    > orders-backup-$(date +%Y%m%d).txt
+
+# Формат: timestamp\tkey\tvalue
+```
+
+**2. kafkacat/kcat (быстрее):**
+
+```bash
+# Экспорт в JSON
+kcat -b kafka:9092 \
+    -t orders \
+    -C \
+    -e \
+    -f '{"timestamp":%T,"key":"%k","value":%s}\n' \
+    > orders-backup.json
+
+# С метаданными
+kcat -b kafka:9092 \
+    -t orders \
+    -C \
+    -e \
+    -J \
+    > orders-backup-full.json
+
+# Экспорт нескольких топиков
+for topic in orders payments users; do
+    kcat -b kafka:9092 -t $topic -C -e -J > ${topic}-backup.json
+done
+```
+
+**3. Python скрипт с Avro:**
+
+```python
+#!/usr/bin/env python3
+# kafka-backup.py
+
+from kafka import KafkaConsumer
+from confluent_kafka import Consumer
+from confluent_kafka.avro import AvroConsumer
+import json
+import gzip
+from datetime import datetime
+
+def backup_topic(topic, bootstrap_servers, output_file, schema_registry=None):
+    """Бэкап топика в файл"""
+    
+    if schema_registry:
+        # Для Avro
+        consumer = AvroConsumer({
+            'bootstrap.servers': bootstrap_servers,
+            'group.id': f'backup-{topic}-{datetime.now().timestamp()}',
+            'auto.offset.reset': 'earliest',
+            'schema.registry.url': schema_registry
+        })
+    else:
+        consumer = Consumer({
+            'bootstrap.servers': bootstrap_servers,
+            'group.id': f'backup-{topic}-{datetime.now().timestamp()}',
+            'auto.offset.reset': 'earliest'
+        })
+    
+    consumer.subscribe([topic])
+    
+    with gzip.open(output_file, 'wt') as f:
+        count = 0
+        empty_polls = 0
+        
+        while empty_polls < 10:
+            msg = consumer.poll(1.0)
+            
+            if msg is None:
+                empty_polls += 1
+                continue
+            
+            if msg.error():
+                print(f"Error: {msg.error()}")
+                continue
+            
+            empty_polls = 0
+            
+            record = {
+                'topic': msg.topic(),
+                'partition': msg.partition(),
+                'offset': msg.offset(),
+                'timestamp': msg.timestamp()[1],
+                'key': msg.key().decode('utf-8') if msg.key() else None,
+                'value': msg.value() if isinstance(msg.value(), dict) 
+                         else json.loads(msg.value().decode('utf-8'))
+            }
+            
+            f.write(json.dumps(record) + '\n')
+            count += 1
+            
+            if count % 10000 == 0:
+                print(f"Exported {count} messages")
+    
+    consumer.close()
+    print(f"Backup completed: {count} messages to {output_file}")
+
+# Использование
+backup_topic(
+    topic='orders',
+    bootstrap_servers='kafka:9092',
+    output_file=f'orders-backup-{datetime.now().strftime("%Y%m%d")}.json.gz',
+    schema_registry='http://schema-registry:8081'  # опционально
+)
+```
+
+**4. Kafka Connect для бэкапа в S3:**
+
+```json
+{
+  "name": "s3-backup-connector",
+  "config": {
+    "connector.class": "io.confluent.connect.s3.S3SinkConnector",
+    "tasks.max": "4",
+    "topics": "orders,payments,users",
+    "s3.bucket.name": "kafka-backups",
+    "s3.region": "us-east-1",
+    "storage.class": "io.confluent.connect.s3.storage.S3Storage",
+    "format.class": "io.confluent.connect.s3.format.json.JsonFormat",
+    "partitioner.class": "io.confluent.connect.storage.partitioner.TimeBasedPartitioner",
+    "path.format": "'year'=YYYY/'month'=MM/'day'=dd/'hour'=HH",
+    "partition.duration.ms": "3600000",
+    "rotate.interval.ms": "600000",
+    "flush.size": "10000",
+    "timezone": "UTC"
+  }
+}
+```
+
+---
+
+### Вопрос 15: Как восстановить Kafka из бэкапа?
+
+**Ответ:**
+
+**1. Восстановление из MirrorMaker 2 (failover):**
+
+```bash
+# На backup кластере топики имеют префикс source.*
+# Нужно переключить клиентов на backup кластер
+
+# Проверка consumer offsets (синхронизированы через checkpoints)
+kafka-consumer-groups.sh \
+    --bootstrap-server kafka-backup:9092 \
+    --describe \
+    --group my-consumer-group
+
+# Опция 1: Клиенты подключаются к source.* топикам
+# bootstrap.servers=kafka-backup:9092
+# topics=source.orders
+
+# Опция 2: Переименовать топики (ReplicatorTool)
+# Или создать alias через Kafka Streams
+```
+
+**2. Восстановление из log segments:**
+
+```bash
+#!/bin/bash
+# kafka-restore.sh
+
+BACKUP_FILE="kafka-backup-20240115.tar.gz"
+KAFKA_DATA_DIR="/var/lib/kafka/data"
+RESTORE_TOPICS="orders payments users"
+
+# Остановить Kafka брокер
+systemctl stop kafka
+
+# Распаковать бэкап
+tar -xzf ${BACKUP_FILE} -C /tmp/kafka-restore
+
+# Восстановить выбранные топики
+for topic in ${RESTORE_TOPICS}; do
+    # Удалить существующие данные топика
+    rm -rf ${KAFKA_DATA_DIR}/${topic}-*
+    
+    # Скопировать из бэкапа
+    cp -r /tmp/kafka-restore/*/${topic}-* ${KAFKA_DATA_DIR}/
+done
+
+# Восстановить конфигурацию (опционально)
+# cp /tmp/kafka-restore/*/config/* /etc/kafka/
+
+# Исправить права
+chown -R kafka:kafka ${KAFKA_DATA_DIR}
+
+# Запустить Kafka
+systemctl start kafka
+
+# Дождаться восстановления
+sleep 30
+
+# Проверить топики
+kafka-topics.sh --bootstrap-server localhost:9092 --list
+kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic orders
+
+# Очистка
+rm -rf /tmp/kafka-restore
+```
+
+**3. Восстановление из JSON/export файлов:**
+
+```python
+#!/usr/bin/env python3
+# kafka-restore.py
+
+from kafka import KafkaProducer
+import json
+import gzip
+
+def restore_topic(input_file, bootstrap_servers, target_topic=None):
+    """Восстановление топика из файла бэкапа"""
+    
+    producer = KafkaProducer(
+        bootstrap_servers=bootstrap_servers,
+        key_serializer=lambda k: k.encode('utf-8') if k else None,
+        value_serializer=lambda v: json.dumps(v).encode('utf-8'),
+        acks='all',
+        retries=3
+    )
+    
+    count = 0
+    open_func = gzip.open if input_file.endswith('.gz') else open
+    
+    with open_func(input_file, 'rt') as f:
+        for line in f:
+            record = json.loads(line.strip())
+            
+            topic = target_topic or record.get('topic')
+            key = record.get('key')
+            value = record.get('value')
+            
+            producer.send(topic, key=key, value=value)
+            count += 1
+            
+            if count % 10000 == 0:
+                producer.flush()
+                print(f"Restored {count} messages")
+    
+    producer.flush()
+    producer.close()
+    print(f"Restore completed: {count} messages to {topic}")
+
+# Использование
+restore_topic(
+    input_file='orders-backup-20240115.json.gz',
+    bootstrap_servers='kafka:9092',
+    target_topic='orders'  # или None чтобы использовать оригинальный
+)
+```
+
+**4. Восстановление consumer offsets:**
+
+```bash
+# Экспорт offsets из backup кластера
+kafka-consumer-groups.sh \
+    --bootstrap-server kafka-backup:9092 \
+    --group my-consumer-group \
+    --describe \
+    --all-groups \
+    > consumer-offsets.txt
+
+# Сброс offsets на production кластере
+kafka-consumer-groups.sh \
+    --bootstrap-server kafka-prod:9092 \
+    --group my-consumer-group \
+    --topic orders \
+    --reset-offsets \
+    --to-offset 1000000 \
+    --execute
+
+# Или к определённому времени
+kafka-consumer-groups.sh \
+    --bootstrap-server kafka-prod:9092 \
+    --group my-consumer-group \
+    --all-topics \
+    --reset-offsets \
+    --to-datetime 2024-01-15T00:00:00.000 \
+    --execute
+```
+
+**5. Restore script для S3:**
+
+```bash
+#!/bin/bash
+# kafka-restore-s3.sh
+
+S3_BUCKET="s3://kafka-backups"
+BACKUP_DATE="20240115"
+KAFKA_DATA_DIR="/var/lib/kafka/data"
+TOPICS="orders payments users"
+
+# Остановить Kafka
+systemctl stop kafka
+
+for topic in ${TOPICS}; do
+    echo "Restoring ${topic}..."
+    
+    # Удалить существующие данные
+    rm -rf ${KAFKA_DATA_DIR}/${topic}-*
+    
+    # Скачать из S3
+    aws s3 sync "${S3_BUCKET}/${BACKUP_DATE}/${topic}-0" "${KAFKA_DATA_DIR}/${topic}-0/"
+    aws s3 sync "${S3_BUCKET}/${BACKUP_DATE}/${topic}-1" "${KAFKA_DATA_DIR}/${topic}-1/"
+    # ... для всех партиций
+done
+
+# Права
+chown -R kafka:kafka ${KAFKA_DATA_DIR}
+
+# Запустить Kafka
+systemctl start kafka
+```
+
+---
+
+### Вопрос 16: Какие best practices для бэкапирования Kafka?
+
+**Ответ:**
+
+**1. Стратегия бэкапирования:**
+
+| Сценарий | Рекомендация |
+|----------|--------------|
+| DR (Disaster Recovery) | MirrorMaker 2 в другой DC |
+| Архивирование | Kafka Connect → S3 |
+| Point-in-time restore | Log segments + consumer offsets |
+| Compliance | Kafka Connect → cold storage |
+
+**2. Checklist:**
+
+```
+□ Определить RPO/RTO
+□ Выбрать стратегию бэкапирования
+□ Настроить мониторинг лага репликации
+□ Регулярно тестировать восстановление
+□ Бэкапить:
+  □ Данные топиков
+  □ Consumer offsets
+  □ Конфигурации топиков
+  □ ACL
+  □ Schema Registry (если используется)
+□ Документировать процедуру восстановления
+```
+
+**3. Мониторинг бэкапов:**
+
+```yaml
+# Prometheus alerts
+groups:
+- name: kafka-backup
+  rules:
+  - alert: KafkaMirrorMakerLagHigh
+    expr: kafka_consumer_group_lag{group=~"mirrormaker.*"} > 10000
+    for: 5m
+    labels:
+      severity: warning
+    annotations:
+      summary: "MirrorMaker lag is high"
+      
+  - alert: KafkaBackupJobFailed
+    expr: backup_job_last_success_timestamp < (time() - 86400)
+    for: 1h
+    labels:
+      severity: critical
+    annotations:
+      summary: "Kafka backup hasn't run in 24 hours"
+```
+
+**4. Retention vs Backup:**
+
+```properties
+# Не путать retention с backup!
+
+# Retention - как долго хранить в Kafka
+log.retention.hours=168  # 7 дней
+log.retention.bytes=-1
+
+# Это НЕ бэкап! После retention данные удаляются.
+# Бэкап нужен для:
+# - DR (кластер недоступен)
+# - Случайное удаление топика
+# - Compliance/audit
+# - Миграция
+```
+
+**Ключевые моменты:**
+- MirrorMaker 2 — лучший вариант для DR
+- Регулярно тестируйте restore процедуру
+- Бэкапьте Schema Registry отдельно
+- Consumer offsets критичны для восстановления
+- Мониторьте лаг репликации
+
 
